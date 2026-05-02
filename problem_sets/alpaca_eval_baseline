@@ -1,0 +1,107 @@
+import json
+import time
+import random
+from datasets import load_dataset
+
+# =========================
+# MODEL GENERATION (EDIT THIS)
+# =========================
+def generate_response(instruction: str):
+    """
+    Replace this with your actual LLaMA 3.1 8B call.
+    """
+    # ---- PLACEHOLDER ----
+    return "This is a sample response."
+    # ---------------------
+
+
+# =========================
+# (a) GENERATE OUTPUTS
+# =========================
+def run_alpaca_eval():
+    dataset = load_dataset("tatsu-lab/alpaca_eval", split="eval")
+
+    results = []
+
+    start_time = time.time()
+
+    for example in dataset:
+        instruction = example["instruction"]
+
+        output = generate_response(instruction)
+
+        record = {
+            "instruction": instruction,
+            "output": output,
+            "generator": "llama-3.1-8b-base",
+            "dataset": example.get("dataset", "alpaca_eval")
+        }
+
+        results.append(record)
+
+    end_time = time.time()
+
+    # =========================
+    # SAVE JSON (REQUIRED FORMAT)
+    # =========================
+    with open("alpaca_outputs.json", "w") as f:
+        json.dump(results, f, indent=2)
+
+    # =========================
+    # (b) THROUGHPUT
+    # =========================
+    total_time = end_time - start_time
+    throughput = len(results) / total_time
+
+    print("\n=== THROUGHPUT ===")
+    print(f"{throughput:.2f} examples/sec")
+
+    # =========================
+    # (c) WINRATE (MANUAL STEP)
+    # =========================
+    print("\n=== NEXT STEP ===")
+    print("""
+Run this command to compute winrate:
+
+uv run alpaca_eval --model_outputs alpaca_outputs.json \\
+    --annotators_config 'scripts/alpaca_eval_vllm_llama3_3_70b_fn' \\
+    --base-dir .
+
+Then report:
+- winrate
+- length-controlled winrate
+""")
+
+    return results, throughput
+
+
+# =========================
+# (d) ERROR ANALYSIS
+# =========================
+def error_analysis(results):
+    print("\n=== ERROR ANALYSIS (WRITEUP TEMPLATE) ===")
+
+    sample = random.sample(results, 10)
+
+    for i, ex in enumerate(sample[:5]):
+        print("\n--- Example", i+1, "---")
+        print("Instruction:", ex["instruction"])
+        print("Output:", ex["output"])
+
+    print("""
+Example writeup:
+
+The model is often dispreferred due to vague or incomplete responses that do not fully address the instruction.
+In several cases, it produces generic answers instead of specific, detailed outputs expected by the task.
+Additionally, the model sometimes lacks factual accuracy or fails to follow formatting instructions.
+There are occasional cases where the evaluator may prefer GPT-4 outputs even when the baseline response is reasonable,
+suggesting some disagreement with the automatic annotator.
+""")
+
+
+# =========================
+# RUN EVERYTHING
+# =========================
+if __name__ == "__main__":
+    results, throughput = run_alpaca_eval()
+    error_analysis(results)

@@ -1,0 +1,97 @@
+import torch
+from torch.utils.data import Dataset, DataLoader
+import json
+import random
+
+
+# =========================
+# (a) DATASET
+# =========================
+class PackedSFTDataset(Dataset):
+    def __init__(self, tokenizer, dataset_path, seq_length, shuffle=True):
+        self.tokenizer = tokenizer
+        self.seq_length = seq_length
+
+        # load dataset (assumes JSONL with "instruction" or "text")
+        data = []
+        with open(dataset_path, "r") as f:
+            for line in f:
+                data.append(json.loads(line))
+
+        # extract text (handle common formats)
+        texts = []
+        for ex in data:
+            if "text" in ex:
+                texts.append(ex["text"])
+            elif "instruction" in ex:
+                texts.append(ex["instruction"])
+            else:
+                texts.append(str(ex))
+
+        # tokenize all text
+        tokenized = []
+        for t in texts:
+            tokens = tokenizer.encode(t)
+            tokenized.extend(tokens)
+
+        # optionally shuffle BEFORE concatenation
+        if shuffle:
+            random.shuffle(tokenized)
+
+        self.tokens = tokenized
+
+        # compute number of sequences
+        self.num_sequences = len(self.tokens) // self.seq_length
+
+    def __len__(self):
+        return self.num_sequences
+
+    def __getitem__(self, i):
+        start = i * self.seq_length
+        end = start + self.seq_length
+
+        chunk = self.tokens[start:end]
+
+        input_ids = torch.tensor(chunk, dtype=torch.long)
+        labels = torch.tensor(chunk, dtype=torch.long)
+
+        return {
+            "input_ids": input_ids,
+            "labels": labels
+        }
+
+
+# =========================
+# (b) BATCHING FUNCTION
+# =========================
+def iterate_batches(dataset, batch_size, shuffle=True):
+    dataloader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle
+    )
+
+    for batch in dataloader:
+        yield batch
+
+
+# =========================
+# OPTIONAL TEST RUN
+# =========================
+if __name__ == "__main__":
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+
+    dataset = PackedSFTDataset(
+        tokenizer=tokenizer,
+        dataset_path="train.jsonl",  # change path
+        seq_length=16,
+        shuffle=True
+    )
+
+    print("Dataset length:", len(dataset))
+
+    for batch in iterate_batches(dataset, batch_size=2):
+        print(batch)
+        break

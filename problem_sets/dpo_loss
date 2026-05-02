@@ -1,0 +1,73 @@
+import torch
+import torch.nn.functional as F
+
+
+def sequence_logprob(model, tokenizer, text, device):
+    """
+    Computes log p(text) = sum log p(token_t | previous tokens)
+    """
+    tokens = tokenizer(text, return_tensors="pt")
+    input_ids = tokens["input_ids"].to(device)
+
+    with torch.no_grad():
+        outputs = model(input_ids=input_ids)
+
+    logits = outputs.logits[:, :-1, :]      # shift
+    labels = input_ids[:, 1:]               # next tokens
+
+    log_probs = F.log_softmax(logits, dim=-1)
+
+    token_log_probs = log_probs.gather(
+        dim=-1,
+        index=labels.unsqueeze(-1)
+    ).squeeze(-1)
+
+    return token_log_probs.sum()
+
+
+def per_instance_dpo_loss(
+    model,
+    ref_model,
+    tokenizer,
+    prompt,
+    chosen,
+    rejected,
+    beta=1.0,
+    device="cuda"
+):
+    """
+    Computes per-instance DPO loss.
+
+    Args:
+        model: policy model
+        ref_model: reference model
+        tokenizer: tokenizer
+        prompt: string
+        chosen: preferred response
+        rejected: non-preferred response
+        beta: temperature parameter
+
+    Returns:
+        scalar loss (torch tensor)
+    """
+
+    # format using Alpaca template + EOS
+    eos = tokenizer.eos_token or ""
+
+    x_yw = prompt + chosen + eos
+    x_yl = prompt + rejected + eos
+
+    # log probabilities under policy
+    logp_w = sequence_logprob(model, tokenizer, x_yw, device)
+    logp_l = sequence_logprob(model, tokenizer, x_yl, device)
+
+    # log probabilities under reference
+    logp_w_ref = sequence_logprob(ref_model, tokenizer, x_yw, device)
+    logp_l_ref = sequence_logprob(ref_model, tokenizer, x_yl, device)
+
+    # DPO objective
+    diff = (logp_w - logp_l) - (logp_w_ref - logp_l_ref)
+
+    loss = -F.logsigmoid(beta * diff)
+
+    return loss

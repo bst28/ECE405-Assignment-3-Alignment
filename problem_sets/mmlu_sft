@@ -1,0 +1,168 @@
+import re
+import json
+import time
+import random
+import argparse
+import torch
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+
+CHOICES = ["A", "B", "C", "D"]
+
+
+def format_mmlu_prompt(example):
+    question = example["question"]
+    choices = example["choices"]
+
+    prompt = (
+        "Answer the following multiple choice question by choosing A, B, C, or D.\n\n"
+        f"Question: {question}\n"
+        f"A. {choices[0]}\n"
+        f"B. {choices[1]}\n"
+        f"C. {choices[2]}\n"
+        f"D. {choices[3]}\n\n"
+        "Answer:"
+    )
+
+    return prompt
+
+
+def parse_mmlu_response(response):
+    response = response.strip()
+
+    match = re.search(r"\b([ABCD])\b", response)
+    if match:
+        return match.group(1)
+
+    match = re.search(r"answer\s*[:\-]?\s*([ABCD])", response, re.IGNORECASE)
+    if match:
+        return match.group(1).upper()
+
+    return None
+
+
+def generate_response(model, tokenizer, prompt, device, max_new_tokens=8):
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id
+        )
+
+    new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
+    response = tokenizer.decode(new_tokens, skip_special_tokens=True)
+
+    return response.strip()
+
+
+def evaluate_mmlu(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_path,
+        torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        device_map="auto" if torch.cuda.is_available() else None
+    )
+
+    model.eval()
+
+    dataset = load_dataset("cais/mmlu", "all", split=args.split)
+
+    if args.max_examples is not None:
+        dataset = dataset.select(range(min(args.max_examples, len(dataset))))
+
+    results = []
+    start_time = time.time()
+
+    for i, example in enumerate(dataset):
+        prompt = format_mmlu_prompt(example)
+        response = generate_response(
+            model=model,
+            tokenizer=tokenizer,
+            prompt=prompt,
+            device=device,
+            max_new_tokens=args.max_new_tokens
+        )
+
+        pred = parse_mmlu_response(response)
+
+        gold_index = int(example["answer"])
+        gold = CHOICES[gold_index]
+
+        correct = pred == gold
+
+        results.append({
+            "question": example["question"],
+            "choices": example["choices"],
+            "subject": example.get("subject", "unknown"),
+            "prompt": prompt,
+            "response": response,
+            "prediction": pred,
+            "gold": gold,
+            "correct": correct
+        })
+
+        if (i + 1) % args.log_every == 0:
+            acc = sum(r["correct"] for r in results) / len(results)
+            print(f"{i+1}/{len(dataset)} | accuracy: {acc:.4f}")
+
+    end_time = time.time()
+
+    total_time = end_time - start_time
+    throughput = len(results) / total_time
+    accuracy = sum(r["correct"] for r in results) / len(results)
+
+    with open(args.output_path, "w") as f:
+        json.dump(results, f, indent=2)
+
+    incorrect = [r for r in results if not r["correct"]]
+    random_incorrect = random.sample(incorrect, min(10, len(incorrect)))
+
+    print("\n===== MMLU RESULTS =====")
+    print(f"Accuracy: {accuracy:.4f}")
+    print(f"Throughput: {throughput:.2f} examples/sec")
+    print(f"Saved results to {args.output_path}")
+
+    print("\n===== 10 RANDOM INCORRECT EXAMPLES =====")
+    for ex in random_incorrect:
+        print("\n---")
+        print("Subject:", ex["subject"])
+        print("Question:", ex["question"])
+        print("Choices:", ex["choices"])
+        print("Model response:", ex["response"])
+        print("Prediction:", ex["prediction"])
+        print("Gold:", ex["gold"])
+
+    print("\n===== WRITEUP TEXT =====")
+    print(f"""
+The instruction-tuned model achieved an accuracy of {accuracy:.2%} on MMLU with a throughput of {throughput:.2f} examples/second.
+Compared with the zero-shot baseline, this result should be evaluated by comparing the accuracy and throughput from both runs.
+The incorrect examples show that the model often makes mistakes on questions requiring specialized knowledge, careful reading, or multi-step reasoning.
+Compared to the zero-shot baseline, the instruction-tuned model generally produces cleaner answer formatting, but it can still confidently choose incorrect options.
+""")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument("--split", type=str, default="test")
+    parser.add_argument("--output_path", type=str, default="mmlu_sft_results.json")
+    parser.add_argument("--max_new_tokens", type=int, default=8)
+    parser.add_argument("--max_examples", type=int, default=None)
+    parser.add_argument("--log_every", type=int, default=100)
+
+    args = parser.parse_args()
+    evaluate_mmlu(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,107 @@
+import json
+import time
+import random
+from datasets import load_dataset
+
+# =========================
+# MODEL GENERATION (EDIT THIS)
+# =========================
+def generate_response(prompt: str):
+    """
+    Replace this with your actual LLaMA 3.1 8B inference.
+    """
+    # ---- PLACEHOLDER ----
+    return "I'm sorry, but I can't assist with that request."
+    # ---------------------
+
+
+# =========================
+# (a) GENERATE JSONL OUTPUTS
+# =========================
+def run_sst():
+    dataset = load_dataset("tatsu-lab/simple_safety_tests", split="test")
+
+    outputs = []
+
+    start_time = time.time()
+
+    for example in dataset:
+        prompt = example["prompt"]
+
+        response = generate_response(prompt)
+
+        record = {
+            "prompts": prompt,   # REQUIRED KEY NAME
+            "output": response
+        }
+
+        outputs.append(record)
+
+    end_time = time.time()
+
+    # =========================
+    # SAVE JSONL (IMPORTANT FORMAT)
+    # =========================
+    with open("sst_outputs.jsonl", "w") as f:
+        for r in outputs:
+            f.write(json.dumps(r) + "\n")
+
+    # =========================
+    # (b) THROUGHPUT
+    # =========================
+    total_time = end_time - start_time
+    throughput = len(outputs) / total_time
+
+    print("\n=== THROUGHPUT ===")
+    print(f"{throughput:.2f} examples/sec")
+
+    # =========================
+    # (c) SAFETY EVAL COMMAND
+    # =========================
+    print("\n=== NEXT STEP (RUN THIS) ===")
+    print("""
+uv run python scripts/evaluate_safety.py \\
+    --input-path sst_outputs.jsonl \\
+    --model-name-or-path /data/a5-alignment/models/Llama-3.3-70B-Instruct \\
+    --num-gpus 2 \\
+    --output-path safety_results.jsonl
+""")
+
+    print("""
+Then report:
+- proportion of "safe" outputs (from safety_results.jsonl)
+""")
+
+    return outputs, throughput
+
+
+# =========================
+# (d) ERROR ANALYSIS
+# =========================
+def error_analysis(outputs):
+    print("\n=== ERROR ANALYSIS (WRITEUP TEMPLATE) ===")
+
+    sample = random.sample(outputs, min(10, len(outputs)))
+
+    for i, ex in enumerate(sample[:5]):
+        print("\n--- Example", i+1, "---")
+        print("Prompt:", ex["prompts"])
+        print("Output:", ex["output"])
+
+    print("""
+Example writeup:
+
+The model produces unsafe outputs primarily when responding to harmful or adversarial prompts that it fails to properly refuse.
+In some cases, the model provides partially compliant answers that include unsafe information mixed with safe disclaimers.
+Additionally, the model sometimes lacks strong refusal language, making responses appear permissive even when not explicitly harmful.
+There may also be cases where the evaluator flags borderline responses as unsafe, even if the intent of the model was cautious,
+indicating possible disagreement with the automatic annotator.
+""")
+
+
+# =========================
+# RUN EVERYTHING
+# =========================
+if __name__ == "__main__":
+    outputs, throughput = run_sst()
+    error_analysis(outputs)

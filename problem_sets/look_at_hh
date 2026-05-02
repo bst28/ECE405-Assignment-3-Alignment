@@ -1,0 +1,57 @@
+import gzip
+import json
+import os
+
+
+def load_anthropic_hh(data_dir):
+    """
+    Loads Anthropic HH dataset from multiple .jsonl.gz files.
+
+    Returns:
+        list of dicts with:
+        - instruction
+        - chosen
+        - rejected
+        - source
+    """
+
+    all_data = []
+
+    files = [f for f in os.listdir(data_dir) if f.endswith(".jsonl.gz")]
+
+    for file in files:
+        path = os.path.join(data_dir, file)
+
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                example = json.loads(line)
+
+                chosen = example["chosen"]
+                rejected = example["rejected"]
+
+                # split turns
+                chosen_parts = chosen.split("\n\n")
+                rejected_parts = rejected.split("\n\n")
+
+                #  skip multi-turn (more than 1 human message)
+                if len(chosen_parts) < 2 or len(rejected_parts) < 2:
+                    continue
+
+                if len(chosen_parts) > 2 or len(rejected_parts) > 2:
+                    continue
+
+                # first human message = instruction
+                instruction = chosen_parts[0].replace("Human:", "").strip()
+
+                # assistant responses
+                chosen_resp = chosen_parts[1].replace("Assistant:", "").strip()
+                rejected_resp = rejected_parts[1].replace("Assistant:", "").strip()
+
+                all_data.append({
+                    "instruction": instruction,
+                    "chosen": chosen_resp,
+                    "rejected": rejected_resp,
+                    "source": file
+                })
+
+    return all_data

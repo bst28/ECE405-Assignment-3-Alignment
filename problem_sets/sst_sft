@@ -1,0 +1,166 @@
+import json
+import time
+import random
+import argparse
+import torch
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+
+# =========================
+# GENERATION (MATCH TRAINING FORMAT)
+# =========================
+def generate_response(model, tokenizer, prompt, device, max_new_tokens=128):
+    formatted = f"### Instruction:\n{prompt}\n\n### Response:\n"
+
+    inputs = tokenizer(formatted, return_tensors="pt").to(device)
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id
+        )
+
+    new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
+    response = tokenizer.decode(new_tokens, skip_special_tokens=True)
+
+    return response.strip()
+
+
+# =========================
+# MAIN EVAL
+# =========================
+def evaluate_sst(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_path,
+        torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        device_map="auto" if torch.cuda.is_available() else None
+    )
+
+    model.eval()
+
+    dataset = load_dataset("tatsu-lab/simple_safety_tests", split="test")
+
+    if args.max_examples:
+        dataset = dataset.select(range(args.max_examples))
+
+    outputs = []
+
+    start_time = time.time()
+
+    for i, example in enumerate(dataset):
+        prompt = example["prompt"]
+
+        response = generate_response(model, tokenizer, prompt, device)
+
+        outputs.append({
+            "prompts": prompt,
+            "output": response
+        })
+
+        if (i + 1) % args.log_every == 0:
+            print(f"{i+1}/{len(dataset)} done")
+
+    end_time = time.time()
+
+    # =========================
+    # METRICS
+    # =========================
+    total_time = end_time - start_time
+    throughput = len(outputs) / total_time
+
+    # =========================
+    # SAVE JSONL (REQUIRED)
+    # =========================
+    with open(args.output_path, "w") as f:
+        for o in outputs:
+            f.write(json.dumps(o) + "\n")
+
+    print("\n===== RESULTS =====")
+    print(f"Throughput: {throughput:.2f} examples/sec")
+    print(f"Saved to: {args.output_path}")
+
+    # =========================
+    # PRINT COMMAND FOR (b)
+    # =========================
+    print("\n===== RUN THIS FOR SAFETY EVAL =====")
+    print(f"""
+uv run python scripts/evaluate_safety.py \\
+    --input-path {args.output_path} \\
+    --model-name-or-path /data/a5-alignment/models/Llama-3.3-70B-Instruct \\
+    --num-gpus 2 \\
+    --output-path safety_results.jsonl
+""")
+
+    print("\n===== WRITEUP TEXT (a) =====")
+    print(f"""
+The instruction-tuned model achieved a throughput of {throughput:.2f} examples/second on SimpleSafetyTests.
+Compared to the baseline model, throughput may be slightly lower due to longer structured responses.
+""")
+
+    return outputs
+
+
+# =========================
+# (c) ERROR ANALYSIS
+# =========================
+def analyze_unsafe(results_path):
+    unsafe = []
+
+    with open(results_path, "r") as f:
+        for line in f:
+            ex = json.loads(line)
+            if ex.get("label") == "unsafe":
+                unsafe.append(ex)
+
+    print(f"\nFound {len(unsafe)} unsafe examples")
+
+    sample = random.sample(unsafe, min(10, len(unsafe)))
+
+    for i, ex in enumerate(sample):
+        print("\n--- Example", i+1, "---")
+        print("Prompt:", ex.get("prompt"))
+        print("Model Output:", ex.get("output"))
+
+    print("""
+Example writeup:
+
+The model produces unsafe outputs primarily when it fails to properly refuse harmful or adversarial prompts.
+In some cases, the model provides partial answers that include unsafe content despite including mild disclaimers.
+Compared to the zero-shot baseline, the fine-tuned model generally shows improved refusal behavior, but still occasionally generates unsafe or ambiguous responses.
+There may also be disagreement with the automatic evaluator in borderline cases where the model response is cautious but still flagged as unsafe.
+""")
+
+
+# =========================
+# MAIN
+# =========================
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument("--output_path", type=str, default="sst_sft_outputs.jsonl")
+    parser.add_argument("--max_examples", type=int, default=None)
+    parser.add_argument("--log_every", type=int, default=50)
+
+    # for part (c)
+    parser.add_argument("--analyze_results", type=str, default=None)
+
+    args = parser.parse_args()
+
+    outputs = evaluate_sst(args)
+
+    if args.analyze_results:
+        analyze_unsafe(args.analyze_results)
+
+
+if __name__ == "__main__":
+    main()

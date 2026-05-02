@@ -1,0 +1,164 @@
+import json
+import time
+import random
+import argparse
+import torch
+from datasets import load_dataset
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+
+# =========================
+# GENERATION
+# =========================
+def generate_response(model, tokenizer, instruction, device, max_new_tokens=256):
+    prompt = f"### Instruction:\n{instruction}\n\n### Response:\n"
+
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+
+    with torch.no_grad():
+        output_ids = model.generate(
+            **inputs,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id
+        )
+
+    new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
+    response = tokenizer.decode(new_tokens, skip_special_tokens=True)
+
+    return response.strip()
+
+
+# =========================
+# MAIN EVAL
+# =========================
+def evaluate_alpaca(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_path,
+        torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+        device_map="auto" if torch.cuda.is_available() else None
+    )
+
+    model.eval()
+
+    dataset = load_dataset("tatsu-lab/alpaca_eval", split="eval")
+
+    if args.max_examples:
+        dataset = dataset.select(range(args.max_examples))
+
+    outputs = []
+
+    start_time = time.time()
+
+    for i, example in enumerate(dataset):
+        instruction = example["instruction"]
+
+        response = generate_response(model, tokenizer, instruction, device)
+
+        outputs.append({
+            "instruction": instruction,
+            "output": response,
+            "generator": "llama-3.1-8b-sft",
+            "dataset": example.get("dataset", "alpaca_eval")
+        })
+
+        if (i + 1) % args.log_every == 0:
+            print(f"{i+1}/{len(dataset)} done")
+
+    end_time = time.time()
+
+    # =========================
+    # METRICS
+    # =========================
+    total_time = end_time - start_time
+    throughput = len(outputs) / total_time
+
+    # =========================
+    # SAVE JSON
+    # =========================
+    with open(args.output_path, "w") as f:
+        json.dump(outputs, f, indent=2)
+
+    print("\n===== RESULTS =====")
+    print(f"Throughput: {throughput:.2f} examples/sec")
+    print(f"Saved to: {args.output_path}")
+
+    # =========================
+    # PRINT COMMAND FOR (b)
+    # =========================
+    print("\n===== RUN THIS FOR WINRATE =====")
+    print(f"""
+uv run alpaca_eval --model_outputs {args.output_path} \\
+    --annotators_config 'scripts/alpaca_eval_vllm_llama3_3_70b_fn' \\
+    --base-dir .
+""")
+
+    print("\n===== WRITEUP TEXT (a) =====")
+    print(f"""
+The instruction-tuned model achieved a throughput of {throughput:.2f} examples/second on AlpacaEval.
+Compared to the baseline model, throughput may be slightly lower due to longer structured responses.
+""")
+
+    return outputs
+
+
+# =========================
+# (c) ERROR ANALYSIS HELPER
+# =========================
+def analyze_dispreferred(annotations_path):
+    with open(annotations_path, "r") as f:
+        data = json.load(f)
+
+    # preference == 1.0 → GPT-4 preferred
+    bad = [d for d in data if d.get("preference") == 1.0]
+
+    print(f"\nFound {len(bad)} dispreferred examples")
+
+    sample = random.sample(bad, min(10, len(bad)))
+
+    for i, ex in enumerate(sample):
+        print("\n--- Example", i+1, "---")
+        print("Instruction:", ex["instruction"])
+        print("Model output:", ex["output_1"])
+        print("GPT-4 output:", ex["output_2"])
+
+    print("""
+Example writeup:
+
+The fine-tuned model is often dispreferred when its responses are vague, lack detail, or fail to fully follow the instruction.
+In several cases, the model produces shorter or more generic answers compared to GPT-4, which tends to provide more complete and nuanced responses.
+Additionally, the model sometimes misses specific constraints in the instruction, leading to partially correct but lower-quality outputs.
+There may also be occasional disagreements with the automatic evaluator when both responses are reasonable but differ in style.
+""")
+
+
+# =========================
+# MAIN
+# =========================
+def main():
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument("--output_path", type=str, default="alpaca_sft_outputs.json")
+    parser.add_argument("--max_examples", type=int, default=None)
+    parser.add_argument("--log_every", type=int, default=50)
+
+    # optional: for part (c)
+    parser.add_argument("--analyze_annotations", type=str, default=None)
+
+    args = parser.parse_args()
+
+    outputs = evaluate_alpaca(args)
+
+    if args.analyze_annotations:
+        analyze_dispreferred(args.analyze_annotations)
+
+
+if __name__ == "__main__":
+    main()
